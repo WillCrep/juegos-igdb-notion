@@ -12,7 +12,7 @@ public sealed class ArcadiaExternalServices(
 {
     private static readonly HashSet<string> IgdbEndpoints =
         ["games", "collections", "franchises"];
-    private static readonly ConcurrentDictionary<Guid, Queue<DateTimeOffset>> GroqRequests = new();
+    private static readonly ConcurrentDictionary<int, Queue<DateTimeOffset>> GroqRequests = new();
     private readonly SemaphoreSlim tokenLock = new(1, 1);
     private string? accessToken;
     private DateTimeOffset tokenExpiresAt;
@@ -48,7 +48,7 @@ public sealed class ArcadiaExternalServices(
     }
 
     public async Task<ExternalResponse> ChatCompletionAsync(
-        Guid userId,
+        int userId,
         string requestBody,
         CancellationToken cancellationToken)
     {
@@ -191,7 +191,7 @@ public sealed class ArcadiaExternalServices(
         return totalCharacters <= 40_000;
     }
 
-    private static bool AllowGroqRequest(Guid userId)
+    private static bool AllowGroqRequest(int userId)
     {
         var now = DateTimeOffset.UtcNow;
         var requests = GroqRequests.GetOrAdd(userId, _ => new Queue<DateTimeOffset>());

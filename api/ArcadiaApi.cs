@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using FinanceApp;
 using Microsoft.Azure.Functions.Worker;
 using Microsoft.Azure.Functions.Worker.Http;
 using Microsoft.Data.SqlClient;
@@ -307,10 +308,10 @@ public sealed class ArcadiaApi(
         [HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "groq/chat/completions")] HttpRequestData request,
         CancellationToken cancellationToken)
     {
-        var authentication = await AuthenticateAsync(request, cancellationToken);
-        if (authentication.Error is not null)
+        var (authUser, _) = await AuthHelper.ValidateTokenAsync(request);
+        if (authUser is null)
         {
-            return authentication.Error;
+            return await JsonAsync(request, HttpStatusCode.Unauthorized, new { error = "La sesión no es válida o expiró." });
         }
 
         var body = await ReadJsonAsync<JsonElement>(request, cancellationToken, 48_000);
@@ -322,7 +323,7 @@ public sealed class ArcadiaApi(
         try
         {
             var result = await externalServices.ChatCompletionAsync(
-                authentication.Account!.UserId,
+                authUser.UserId,
                 body.GetRawText(),
                 cancellationToken);
             return await ExternalResponseAsync(request, result);

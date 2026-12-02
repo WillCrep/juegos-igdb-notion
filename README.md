@@ -45,7 +45,7 @@ No agregues estas credenciales al repositorio, al cliente Flutter ni a `--dart-d
 
 ## API
 
-Todas las rutas requieren HTTPS. Las rutas de cuenta son públicas; sincronización e integración externa requieren `Authorization: Bearer <token>`.
+Todas las rutas requieren HTTPS. Las rutas de cuenta son públicas; sincronización e IGDB requieren una sesión Arcadia (`Authorization: Bearer <token>` o `X-Arcadia-Session`). El proxy de Groq y el escáner financiero usan `x-access-token`, emitido por el inicio de sesión BNK.
 
 ### Cuenta
 
@@ -68,7 +68,7 @@ El cliente combina cambios independientes entre la última base común, el dispo
 ### Proveedores externos
 
 - `POST /api/igdb/query` — recibe `{ "endpoint": "games|collections|franchises", "query": "..." }`.
-- `POST /api/groq/chat/completions` — proxy autenticado con modelo fijado en el backend, tamaño/token acotados y límite temporal por usuario.
+- `POST /api/groq/chat/completions` — proxy autenticado con `x-access-token` BNK, modelo fijado en el backend, tamaño/token acotados y límite temporal por usuario. Envía, por ejemplo, `{ "messages": [{ "role": "user", "content": "..." }] }`; devuelve la respuesta compatible con Groq chat completions.
 
 ## Desarrollo local
 
