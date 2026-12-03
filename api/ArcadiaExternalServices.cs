@@ -12,7 +12,7 @@ public sealed class ArcadiaExternalServices(
 {
     private static readonly HashSet<string> IgdbEndpoints =
         ["games", "collections", "franchises"];
-    private static readonly ConcurrentDictionary<int, Queue<DateTimeOffset>> GroqRequests = new();
+    private static readonly ConcurrentDictionary<string, Queue<DateTimeOffset>> GroqRequests = new();
     private readonly SemaphoreSlim tokenLock = new(1, 1);
     private string? accessToken;
     private DateTimeOffset tokenExpiresAt;
@@ -48,7 +48,7 @@ public sealed class ArcadiaExternalServices(
     }
 
     public async Task<ExternalResponse> ChatCompletionAsync(
-        int userId,
+        string rateLimitKey,
         string requestBody,
         CancellationToken cancellationToken)
     {
@@ -57,7 +57,7 @@ public sealed class ArcadiaExternalServices(
             return new ExternalResponse(HttpStatusCode.RequestEntityTooLarge, """{"error":"La solicitud supera el tamaño permitido."}""");
         }
 
-        if (!AllowGroqRequest(userId))
+        if (!AllowGroqRequest(rateLimitKey))
         {
             return new ExternalResponse(HttpStatusCode.TooManyRequests, """{"error":"Se alcanzó el límite temporal de solicitudes de IA."}""");
         }
@@ -191,10 +191,10 @@ public sealed class ArcadiaExternalServices(
         return totalCharacters <= 40_000;
     }
 
-    private static bool AllowGroqRequest(int userId)
+    private static bool AllowGroqRequest(string rateLimitKey)
     {
         var now = DateTimeOffset.UtcNow;
-        var requests = GroqRequests.GetOrAdd(userId, _ => new Queue<DateTimeOffset>());
+        var requests = GroqRequests.GetOrAdd(rateLimitKey, _ => new Queue<DateTimeOffset>());
         lock (requests)
         {
             while (requests.TryPeek(out var oldest) && now - oldest >= TimeSpan.FromMinutes(1))
