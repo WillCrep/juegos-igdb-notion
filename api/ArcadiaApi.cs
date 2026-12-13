@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using FinanceApp;
@@ -11,6 +12,7 @@ using Microsoft.Extensions.Logging;
 public sealed class ArcadiaApi(
     ArcadiaDatabase database,
     ArcadiaExternalServices externalServices,
+    JwtTokenService jwtTokens,
     ILogger<ArcadiaApi> logger)
 {
     private const int MaximumSnapshotBytes = 16 * 1024 * 1024;
@@ -52,10 +54,14 @@ public sealed class ArcadiaApi(
                 return await JsonAsync(request, HttpStatusCode.Conflict, new { error = "Ese correo ya tiene una cuenta." });
             }
 
+            var accessToken = CreateAccessToken(account);
             return await JsonAsync(request, HttpStatusCode.Created, new
             {
-                token = account.Token,
+                token = accessToken.Token,
+                accessToken = accessToken.Token,
+                refreshToken = account.RefreshToken,
                 expiresAt = account.ExpiresAt,
+                accessTokenExpiresAt = accessToken.ExpiresAt,
                 user = new { id = account.UserId, email = account.Email, displayName = account.DisplayName }
             });
         }
@@ -85,16 +91,57 @@ public sealed class ArcadiaApi(
                 return await JsonAsync(request, HttpStatusCode.Unauthorized, new { error = "Correo o contraseña incorrectos." });
             }
 
+            var accessToken = CreateAccessToken(account);
             return await JsonAsync(request, HttpStatusCode.OK, new
             {
-                token = account.Token,
+                token = accessToken.Token,
+                accessToken = accessToken.Token,
+                refreshToken = account.RefreshToken,
                 expiresAt = account.ExpiresAt,
+                accessTokenExpiresAt = accessToken.ExpiresAt,
                 user = new { id = account.UserId, email = account.Email, displayName = account.DisplayName }
             });
         }
         catch (SqlException exception)
         {
             logger.LogError(exception, "Database error signing in.");
+            return await ServiceUnavailableAsync(request);
+        }
+    }
+
+    [Function("Refresh")]
+    public async Task<HttpResponseData> Refresh(
+        [HttpTrigger(AuthorizationLevel.Anonymous, "post", Route = "auth/refresh")] HttpRequestData request,
+        CancellationToken cancellationToken)
+    {
+        var body = await ReadJsonAsync<ArcadiaRefreshRequest>(request, cancellationToken);
+        var refreshToken = body?.RefreshToken;
+        if (string.IsNullOrWhiteSpace(refreshToken))
+        {
+            return await UnauthorizedAsync(request);
+        }
+
+        try
+        {
+            var account = await database.RefreshSessionAsync(refreshToken, cancellationToken);
+            if (account is null)
+            {
+                return await UnauthorizedAsync(request);
+            }
+
+            var accessToken = CreateAccessToken(account);
+            return await JsonAsync(request, HttpStatusCode.OK, new
+            {
+                token = accessToken.Token,
+                accessToken = accessToken.Token,
+                refreshToken = account.RefreshToken,
+                expiresAt = account.ExpiresAt,
+                accessTokenExpiresAt = accessToken.ExpiresAt
+            });
+        }
+        catch (SqlException exception)
+        {
+            logger.LogError(exception, "Database error refreshing an Arcadia session.");
             return await ServiceUnavailableAsync(request);
         }
     }
@@ -131,15 +178,28 @@ public sealed class ArcadiaApi(
         }
 
         var account = authentication.Account!;
-        var token = GetBearerToken(request);
-        if (token is null)
+        var accessToken = GetBearerToken(request);
+        if (accessToken is null)
         {
             return await UnauthorizedAsync(request);
         }
 
+        var body = await ReadJsonAsync<ArcadiaRefreshRequest>(request, cancellationToken);
+        var refreshToken = body?.RefreshToken;
         try
         {
-            await database.RevokeSessionAsync(account.UserId, token, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(refreshToken))
+            {
+                await database.RevokeSessionAsync(account.UserId, refreshToken, cancellationToken);
+            }
+            else if (!string.IsNullOrWhiteSpace(account.SessionId))
+            {
+                await database.RevokeSessionHashAsync(account.UserId, account.SessionId, cancellationToken);
+            }
+            else
+            {
+                await database.RevokeSessionAsync(account.UserId, accessToken, cancellationToken);
+            }
             return request.CreateResponse(HttpStatusCode.NoContent);
         }
         catch (SqlException exception)
@@ -368,6 +428,16 @@ public sealed class ArcadiaApi(
 
         try
         {
+            if (jwtTokens.TryValidateArcadiaAccessToken(token, out var jwtAccount))
+            {
+                return (jwtAccount, null);
+            }
+
+            if (JwtTokenService.LooksLikeJwt(token))
+            {
+                return (null, await UnauthorizedAsync(request));
+            }
+
             var account = await database.AuthenticateAsync(token, cancellationToken);
             return account is null
                 ? (null, await UnauthorizedAsync(request))
@@ -385,7 +455,8 @@ public sealed class ArcadiaApi(
         if (request.Headers.TryGetValues("X-Arcadia-Session", out var sessionValues))
         {
             var sessionToken = sessionValues.FirstOrDefault()?.Trim();
-            if (IsValidSessionToken(sessionToken))
+            if (sessionToken is not null
+                && (JwtTokenService.LooksLikeJwt(sessionToken) || IsValidSessionToken(sessionToken)))
             {
                 return sessionToken;
             }
@@ -399,7 +470,7 @@ public sealed class ArcadiaApi(
                 && value.Length > 7)
             {
                 var token = value[7..].Trim();
-                if (IsValidSessionToken(token))
+                if (JwtTokenService.LooksLikeJwt(token) || IsValidSessionToken(token))
                 {
                     return token;
                 }
@@ -411,6 +482,12 @@ public sealed class ArcadiaApi(
 
     private static bool IsValidSessionToken(string? token) =>
         token is not null && token.Length is >= 40 and <= 100;
+
+    private IssuedAccessToken CreateAccessToken(RegisteredAccount account) =>
+        jwtTokens.CreateArcadiaAccessToken(
+            new AuthenticatedAccount(account.UserId, account.Email, account.DisplayName),
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(account.RefreshToken)))
+                .ToLowerInvariant());
 
     private static bool IsValidEmail(string? email) =>
         !string.IsNullOrWhiteSpace(email)
@@ -561,6 +638,8 @@ public sealed class ArcadiaApi(
 public sealed record RegisterRequest(string Email, string Password, string DisplayName);
 
 public sealed record LoginRequest(string Email, string Password);
+
+public sealed record ArcadiaRefreshRequest(string? RefreshToken);
 
 public sealed record SaveSnapshotRequest(long BaseRevision, JsonElement Snapshot);
 

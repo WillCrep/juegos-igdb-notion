@@ -36,12 +36,15 @@ Configura estas variables en la configuración de la API integrada de Static Web
 | Variable | Obligatoria | Uso |
 | --- | --- | --- |
 | `SQL_CONNECTION_STRING` | Sí | Conexión cifrada a Azure SQL. |
+| `JWT_SIGNING_KEY` | Sí | Clave aleatoria de al menos 32 bytes para firmar y validar JWT en todas las instancias de Functions. |
 | `IGDB_CLIENT_ID` | Para IGDB | Client ID guardado solo en el backend. |
 | `IGDB_CLIENT_SECRET` | Para IGDB | Secreto guardado solo en el backend. |
 | `GROQ_API_KEY` | Para IA | Clave guardada solo en el backend. |
 | `GROQ_MODEL` | No | Modelo de Groq; predeterminado `llama-3.1-8b-instant`. |
 
 No agregues estas credenciales al repositorio, al cliente Flutter ni a `--dart-define`. Rota las claves que anteriormente estuvieran incluidas en la app y guarda las nuevas solo en Application Settings o en secretos locales excluidos de Git.
+
+Genera `JWT_SIGNING_KEY` con al menos 32 bytes aleatorios (por ejemplo, `openssl rand -base64 32`) y configura el mismo valor en todas las instancias de la API. Cambiarlo invalida los JWT emitidos anteriormente.
 
 ## API
 
@@ -51,12 +54,25 @@ Todas las rutas requieren HTTPS. Las rutas de cuenta son públicas; sincronizaci
 
 - `POST /api/auth/register` — `{ "email", "password", "displayName" }`; contraseña de 12 a 128 caracteres.
 - `POST /api/auth/login` — `{ "email", "password" }`.
+- `POST /api/auth/refresh` — `{ "refreshToken" }`; rota el refresh token y devuelve un JWT nuevo.
 - `GET /api/auth/me` — datos de la cuenta autenticada.
-- `POST /api/auth/logout` — revoca la sesión actual.
+- `POST /api/auth/logout` — revoca el refresh token actual; envía `{ "refreshToken" }` o autentica con el JWT de esa sesión.
 
-Las contraseñas se guardan con PBKDF2-SHA256 y salt aleatorio. Los tokens aleatorios de sesión se guardan como hashes y vencen en 30 días.
+Las contraseñas se guardan con PBKDF2-SHA256 y salt aleatorio. Login y registro devuelven un JWT de acceso válido por 7 días y un refresh token aleatorio. La API solo guarda el hash del refresh token: la vigencia máxima es de 30 días para Arcadia y 60 días para BNK. Cada renovación rota el refresh token y conserva el vencimiento máximo original.
 
-Los clientes pueden enviar el token de sesión con `Authorization: Bearer <token>` o mediante `X-Arcadia-Session`. Flutter envía ambos para mantener la autenticación al pasar por el proxy de Static Web Apps.
+Los clientes Arcadia pueden enviar el JWT con `Authorization: Bearer <token>` o mediante `X-Arcadia-Session`. BNK acepta `x-access-token` y `Authorization: Bearer`; `src/gastos.html` envía ambas cabeceras para mantener compatibilidad. Al vencer el JWT, el cliente envía el refresh token a su endpoint de renovación y reemplaza ambos tokens. Flutter debe guardar el refresh token en almacenamiento seguro del dispositivo.
+
+Los tokens opacos emitidos antes de esta migración se aceptan hasta su vencimiento para no cerrar sesiones al desplegar; mientras se usen, su validación todavía consulta SQL. Los nuevos JWT se validan localmente, sin consultar SQL para autenticación.
+
+Cerrar sesión revoca el refresh token; un access JWT ya emitido puede seguir siendo válido hasta su vencimiento (máximo 7 días), porque su validación no consulta una lista de revocación en SQL.
+
+### BNK
+
+- `POST /api/bnk/auth/register` y `POST /api/bnk/auth/login` — devuelven `token` (JWT de 7 días) y `refreshToken`.
+- `POST /api/bnk/auth/refresh` — `{ "refreshToken" }`; rota el refresh token y devuelve un JWT nuevo.
+- `POST /api/bnk/auth/logout` — `{ "refreshToken" }`; revoca la sesión de renovación.
+
+`src/gastos.html` guarda ambos tokens en `localStorage` y renueva automáticamente el JWT después de un 401. Al ser JSON accesible desde JavaScript, el refresh token queda expuesto ante una vulnerabilidad XSS; Flutter debe usar almacenamiento seguro y no `localStorage`.
 
 ### Sincronización
 

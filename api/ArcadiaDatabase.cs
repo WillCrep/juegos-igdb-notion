@@ -49,7 +49,7 @@ public sealed class ArcadiaDatabase
 
             var session = await CreateSessionAsync(connection, transaction, userId, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
-            return new RegisteredAccount(userId, email, displayName, session.Token, session.ExpiresAt);
+            return new RegisteredAccount(userId, email, displayName, session.RefreshToken, session.ExpiresAt);
         }
         catch (SqlException exception) when (exception.Number is 2601 or 2627)
         {
@@ -120,8 +120,84 @@ public sealed class ArcadiaDatabase
             credentials.UserId,
             credentials.Email,
             credentials.DisplayName,
-            session.Token,
+            session.RefreshToken,
             session.ExpiresAt);
+    }
+
+    public async Task<RegisteredAccount?> RefreshSessionAsync(
+        string refreshToken,
+        CancellationToken cancellationToken)
+    {
+        if (refreshToken.Length is < 40 or > 100
+            || refreshToken.Any(character =>
+                !char.IsAsciiLetterOrDigit(character) && character is not '-' and not '_'))
+        {
+            return null;
+        }
+
+        var oldTokenHash = HashToken(refreshToken);
+        var newRefreshToken = CreateRefreshToken();
+        var newTokenHash = HashToken(newRefreshToken);
+
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(
+            IsolationLevel.ReadCommitted,
+            cancellationToken);
+
+        Guid? userId = null;
+        DateTime? expiresAt = null;
+        await using (var command = new SqlCommand("""
+            UPDATE dbo.ArcadiaSessions
+            SET TokenHash = @NewTokenHash
+            OUTPUT INSERTED.UserId, INSERTED.ExpiresAt
+            WHERE TokenHash = @OldTokenHash AND ExpiresAt > SYSUTCDATETIME();
+            """, connection, transaction))
+        {
+            command.Parameters.Add("@NewTokenHash", SqlDbType.VarBinary, 32).Value = newTokenHash;
+            command.Parameters.Add("@OldTokenHash", SqlDbType.VarBinary, 32).Value = oldTokenHash;
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+            {
+                userId = reader.GetGuid(0);
+                expiresAt = reader.GetDateTime(1);
+            }
+        }
+
+        if (userId is null || expiresAt is null)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return null;
+        }
+
+        RegisteredAccount? account = null;
+        await using (var command = new SqlCommand("""
+            SELECT UserId, Email, DisplayName
+            FROM dbo.ArcadiaUsers
+            WHERE UserId = @UserId;
+            """, connection, transaction))
+        {
+            command.Parameters.Add("@UserId", SqlDbType.UniqueIdentifier).Value = userId.Value;
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+            {
+                account = new RegisteredAccount(
+                    reader.GetGuid(0),
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    newRefreshToken,
+                    expiresAt.Value);
+            }
+        }
+
+        if (account is null)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return null;
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return account;
     }
 
     public async Task<AuthenticatedAccount?> AuthenticateAsync(
@@ -154,6 +230,28 @@ public sealed class ArcadiaDatabase
         CancellationToken cancellationToken)
     {
         var tokenHash = SHA256.HashData(Encoding.UTF8.GetBytes(token));
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new SqlCommand("""
+            DELETE FROM dbo.ArcadiaSessions
+            WHERE UserId = @UserId AND TokenHash = @TokenHash;
+            """, connection);
+        command.Parameters.Add("@UserId", SqlDbType.UniqueIdentifier).Value = userId;
+        command.Parameters.Add("@TokenHash", SqlDbType.VarBinary, 32).Value = tokenHash;
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    public async Task RevokeSessionHashAsync(
+        Guid userId,
+        string sessionId,
+        CancellationToken cancellationToken)
+    {
+        var tokenHash = Convert.FromHexString(sessionId);
+        if (tokenHash.Length != 32)
+        {
+            return;
+        }
+
         await using var connection = new SqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new SqlCommand("""
@@ -256,11 +354,8 @@ public sealed class ArcadiaDatabase
         Guid userId,
         CancellationToken cancellationToken)
     {
-        var token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
-            .TrimEnd('=')
-            .Replace('+', '-')
-            .Replace('/', '_');
-        var tokenHash = SHA256.HashData(Encoding.UTF8.GetBytes(token));
+        var refreshToken = CreateRefreshToken();
+        var tokenHash = HashToken(refreshToken);
         var expiresAt = DateTime.UtcNow.AddDays(30);
 
         await using var command = new SqlCommand("""
@@ -272,24 +367,33 @@ public sealed class ArcadiaDatabase
         command.Parameters.Add("@ExpiresAt", SqlDbType.DateTime2).Value = expiresAt;
         await command.ExecuteNonQueryAsync(cancellationToken);
 
-        return new CreatedSession(token, expiresAt);
+        return new CreatedSession(refreshToken, expiresAt);
     }
+
+    private static string CreateRefreshToken() =>
+        Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
+            .TrimEnd('=')
+            .Replace('+', '-')
+            .Replace('/', '_');
+
+    private static byte[] HashToken(string token) =>
+        SHA256.HashData(Encoding.UTF8.GetBytes(token));
 }
 
 public sealed record RegisteredAccount(
     Guid UserId,
     string Email,
     string DisplayName,
-    string Token,
+    string RefreshToken,
     DateTime ExpiresAt);
 
-public sealed record AuthenticatedAccount(Guid UserId, string Email, string DisplayName);
+public sealed record AuthenticatedAccount(Guid UserId, string Email, string DisplayName, string? SessionId = null);
 
 public sealed record LibrarySnapshot(long Revision, string? Snapshot, DateTime? UpdatedAt);
 
 public sealed record SnapshotWriteResult(bool Saved, long Revision, DateTime? UpdatedAt);
 
-internal sealed record CreatedSession(string Token, DateTime ExpiresAt);
+internal sealed record CreatedSession(string RefreshToken, DateTime ExpiresAt);
 
 internal sealed record StoredCredentials(
     Guid UserId,

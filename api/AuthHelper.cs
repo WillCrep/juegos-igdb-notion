@@ -9,6 +9,8 @@ namespace FinanceApp;
 
 public static class AuthHelper
 {
+    private static readonly Lazy<JwtTokenService> JwtTokens = new(() => new JwtTokenService());
+
     public static string GetConnectionString()
     {
         var connStr = Environment.GetEnvironmentVariable("SQL_CONNECTION_STRING");
@@ -52,41 +54,46 @@ public static class AuthHelper
         return CryptographicOperations.FixedTimeEquals(originalHash, newHash);
     }
 
-    public static async Task<string> CreateSessionTokenAsync(SqlConnection conn, SqlTransaction? tx, int userId)
+    public static async Task<SessionTokenPair> CreateSessionTokenAsync(
+        SqlConnection conn,
+        SqlTransaction? tx,
+        AuthenticatedUser user)
     {
-        byte[] randomBytes = RandomNumberGenerator.GetBytes(32);
-        string token = Convert.ToHexString(randomBytes).ToLower();
+        var refreshToken = CreateRefreshToken();
+        var refreshTokenHash = HashRefreshToken(refreshToken);
+        var refreshExpiresAt = DateTime.UtcNow.AddDays(60);
+        var tokens = CreateTokenPair(user, refreshToken, refreshExpiresAt);
 
-        var sql = @"
+        const string sql = """
             INSERT INTO BnkUserTokens (UserId, Token, ExpiresAt)
-            VALUES (@UserId, @Token, DATEADD(DAY, 60, SYSUTCDATETIME()));";
+            VALUES (@UserId, @Token, @ExpiresAt);
+            """;
 
         using var cmd = new SqlCommand(sql, conn, tx);
-        cmd.Parameters.Add("@UserId", SqlDbType.Int).Value = userId;
-        cmd.Parameters.Add("@Token", SqlDbType.NVarChar, 128).Value = token;
+        cmd.Parameters.Add("@UserId", SqlDbType.Int).Value = user.UserId;
+        cmd.Parameters.Add("@Token", SqlDbType.NVarChar, 128).Value = refreshTokenHash;
+        cmd.Parameters.Add("@ExpiresAt", SqlDbType.DateTime2).Value = refreshExpiresAt;
 
         await cmd.ExecuteNonQueryAsync();
-        return token;
+        return tokens;
     }
 
-    // VALIDACIÓN LIMPIA POR UN SOLO HEADER
     public static async Task<(AuthenticatedUser? User, string? Error)> ValidateTokenAsync(HttpRequestData req)
     {
-        string? token = null;
-
-        // Leer ÚNICAMENTE de x-access-token (en minúsculas o mayúsculas)
-        foreach (var header in req.Headers)
-        {
-            if (header.Key.Equals("x-access-token", StringComparison.OrdinalIgnoreCase))
-            {
-                token = header.Value.FirstOrDefault()?.Trim('"', '\'', ' ', '\t', '\r', '\n');
-                break;
-            }
-        }
-
+        var token = GetRequestToken(req);
         if (string.IsNullOrWhiteSpace(token))
         {
-            return (null, "No se proporcionó la cabecera 'x-access-token'.");
+            return (null, "No se proporcionó un token de sesión.");
+        }
+
+        if (JwtTokens.Value.TryValidateBnkAccessToken(token, out var jwtUser))
+        {
+            return (jwtUser, null);
+        }
+
+        if (JwtTokenService.LooksLikeJwt(token))
+        {
+            return (null, "El token de sesión es inválido o expiró.");
         }
 
         try
@@ -122,9 +129,157 @@ public static class AuthHelper
 
             return (null, "Token de sesión no encontrado en BD o expirado.");
         }
-        catch (Exception ex)
+        catch (SqlException ex)
         {
             return (null, $"Error en Azure SQL: {ex.Message}");
         }
     }
+
+    public static async Task<SessionTokenPair?> RefreshSessionAsync(string refreshToken)
+    {
+        if (refreshToken.Length != 64 || !refreshToken.All(Uri.IsHexDigit))
+        {
+            return null;
+        }
+
+        var oldTokenHash = HashRefreshToken(refreshToken);
+        var newRefreshToken = CreateRefreshToken();
+        var newTokenHash = HashRefreshToken(newRefreshToken);
+        await using var conn = new SqlConnection(GetConnectionString());
+        await conn.OpenAsync();
+        await using var tx = (SqlTransaction)await conn.BeginTransactionAsync();
+
+        int? userId = null;
+        DateTime? refreshExpiresAt = null;
+        await using (var rotate = new SqlCommand("""
+            UPDATE BnkUserTokens
+            SET Token = @NewToken
+            OUTPUT INSERTED.UserId, INSERTED.ExpiresAt
+            WHERE (Token = @OldTokenHash OR Token = @LegacyToken)
+              AND ExpiresAt > SYSUTCDATETIME() AND IsRevoked = 0;
+            """, conn, tx))
+        {
+            rotate.Parameters.Add("@NewToken", SqlDbType.NVarChar, 128).Value = newTokenHash;
+            rotate.Parameters.Add("@OldTokenHash", SqlDbType.NVarChar, 128).Value = oldTokenHash;
+            rotate.Parameters.Add("@LegacyToken", SqlDbType.NVarChar, 128).Value = refreshToken;
+            await using var reader = await rotate.ExecuteReaderAsync();
+            if (await reader.ReadAsync())
+            {
+                userId = reader.GetInt32(0);
+                refreshExpiresAt = reader.GetDateTime(1);
+            }
+        }
+
+        if (userId is null || refreshExpiresAt is null)
+        {
+            await tx.RollbackAsync();
+            return null;
+        }
+
+        AuthenticatedUser? user;
+        await using (var query = new SqlCommand("""
+            SELECT TOP (1) u.UserId, u.Email, u.FullName, hm.HouseholdId,
+                   h.Name AS HouseholdName, ISNULL(hm.Role, 'MEMBER') AS Role, h.InviteCode
+            FROM BnkUsers u
+            LEFT JOIN BnkHouseholdMembers hm ON u.UserId = hm.UserId
+            LEFT JOIN BnkHouseholds h ON hm.HouseholdId = h.HouseholdId
+            WHERE u.UserId = @UserId
+            ORDER BY hm.HouseholdId;
+            """, conn, tx))
+        {
+            query.Parameters.Add("@UserId", SqlDbType.Int).Value = userId.Value;
+            await using var reader = await query.ExecuteReaderAsync();
+            user = await reader.ReadAsync()
+                ? ReadAuthenticatedUser(reader)
+                : null;
+        }
+
+        if (user is null)
+        {
+            await tx.RollbackAsync();
+            return null;
+        }
+
+        var tokens = CreateTokenPair(user, newRefreshToken, refreshExpiresAt.Value);
+        await tx.CommitAsync();
+        return tokens;
+    }
+
+    public static async Task RevokeRefreshTokenAsync(string refreshToken)
+    {
+        if (string.IsNullOrWhiteSpace(refreshToken))
+        {
+            return;
+        }
+
+        await using var conn = new SqlConnection(GetConnectionString());
+        await conn.OpenAsync();
+        await using var cmd = new SqlCommand("""
+            UPDATE BnkUserTokens
+            SET IsRevoked = 1
+            WHERE (Token = @TokenHash OR Token = @LegacyToken) AND IsRevoked = 0;
+            """, conn);
+        cmd.Parameters.Add("@TokenHash", SqlDbType.NVarChar, 128).Value = HashRefreshToken(refreshToken);
+        cmd.Parameters.Add("@LegacyToken", SqlDbType.NVarChar, 128).Value = refreshToken;
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    private static string? GetRequestToken(HttpRequestData request)
+    {
+        foreach (var header in request.Headers)
+        {
+            if (header.Key.Equals("x-access-token", StringComparison.OrdinalIgnoreCase))
+            {
+                return header.Value.FirstOrDefault()?.Trim('"', '\'', ' ', '\t', '\r', '\n');
+            }
+        }
+
+        if (request.Headers.TryGetValues("Authorization", out var authorization))
+        {
+            var value = authorization.FirstOrDefault();
+            if (value is not null
+                && value.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+            {
+                return value[7..].Trim();
+            }
+        }
+
+        return null;
+    }
+
+    private static AuthenticatedUser ReadAuthenticatedUser(SqlDataReader reader) =>
+        new(
+            reader.GetInt32(0),
+            reader.GetString(1),
+            reader.GetString(2),
+            reader.IsDBNull(3) ? null : reader.GetInt32(3),
+            reader.IsDBNull(4) ? null : reader.GetString(4),
+            reader.GetString(5),
+            reader.IsDBNull(6) ? null : reader.GetString(6));
+
+    private static SessionTokenPair CreateTokenPair(
+        AuthenticatedUser user,
+        string refreshToken,
+        DateTime refreshExpiresAt)
+    {
+        var sessionId = HashRefreshToken(refreshToken);
+        var accessToken = JwtTokens.Value.CreateBnkAccessToken(user, sessionId);
+        return new SessionTokenPair(
+            accessToken.Token,
+            refreshToken,
+            accessToken.ExpiresAt,
+            refreshExpiresAt);
+    }
+
+    private static string CreateRefreshToken() =>
+        Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+
+    private static string HashRefreshToken(string token) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token))).ToLowerInvariant();
 }
+
+public sealed record SessionTokenPair(
+    string AccessToken,
+    string RefreshToken,
+    DateTime AccessTokenExpiresAt,
+    DateTime RefreshTokenExpiresAt);

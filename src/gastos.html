@@ -456,6 +456,8 @@
 <script>
   const API_BASE = '/api';
   let jwtToken = localStorage.getItem('token_jwt');
+  let refreshToken = localStorage.getItem('refresh_token');
+  let refreshPromise = null;
   let appData = { accounts: [], categories: [], accountTypes: [], user: null, household: null };
   let currentScope = 'ALL';
   let currentTypeFilter = '';
@@ -516,19 +518,55 @@
   }
 
   // PETICIONES CON AUTENTICACIÓN
-  async function authFetch(url, options = {}) {
-    options.headers = {
+  async function authFetch(url, options = {}, canRefresh = true) {
+    const headers = {
       ...(options.headers || {}),
       'Authorization': `Bearer ${jwtToken}`,
+      'x-access-token': jwtToken,
       'Content-Type': 'application/json'
     };
-
-    const res = await fetch(url, options);
+    const res = await fetch(url, { ...options, headers, credentials: 'same-origin' });
     if (res.status === 401) {
+      if (canRefresh && await refreshSession()) {
+        return authFetch(url, options, false);
+      }
       logout();
       throw new Error('Sesión expirada');
     }
     return res;
+  }
+
+  async function refreshSession() {
+    if (!refreshPromise) {
+      refreshPromise = (async () => {
+        const response = await fetch(`${API_BASE}/bnk/auth/refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({ refreshToken: refreshToken || jwtToken })
+        });
+        if (response.status === 401) return false;
+        if (!response.ok) throw new Error('No se pudo renovar la sesión. Inténtalo de nuevo.');
+
+        const data = await response.json();
+        storeAuthTokens(data);
+        return true;
+      })().finally(() => {
+        refreshPromise = null;
+      });
+    }
+
+    return refreshPromise;
+  }
+
+  function storeAuthTokens(data) {
+    if (!data.token || !data.refreshToken) {
+      throw new Error('La respuesta de autenticación no contiene los tokens requeridos.');
+    }
+    jwtToken = data.token;
+    refreshToken = data.refreshToken;
+    localStorage.setItem('token_jwt', jwtToken);
+    localStorage.setItem('refresh_token', refreshToken);
   }
 
   // CARGAR DATOS PRINCIPALES
@@ -735,6 +773,7 @@
     const res = await fetch(`${API_BASE}/bnk/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
       body: JSON.stringify({
         email: document.getElementById('loginEmail').value,
         password: document.getElementById('loginPassword').value
@@ -743,8 +782,7 @@
 
     if (res.ok) {
       const data = await res.json();
-      localStorage.setItem('token_jwt', data.token);
-      jwtToken = data.token;
+      storeAuthTokens(data);
       initApp();
     } else {
       alert('Correo o contraseña incorrectos.');
@@ -760,6 +798,7 @@
     const res = await fetch(`${API_BASE}/bnk/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
       body: JSON.stringify({
         fullName: document.getElementById('regName').value,
         email: document.getElementById('regEmail').value,
@@ -771,8 +810,7 @@
 
     if (res.ok) {
       const data = await res.json();
-      localStorage.setItem('token_jwt', data.token);
-      jwtToken = data.token;
+      storeAuthTokens(data);
       initApp();
     } else {
       alert('Error en el registro. Verifica los datos o el código.');
@@ -781,9 +819,25 @@
   }
 
   function logout() {
+    const tokenToRevoke = refreshToken;
     localStorage.removeItem('token_jwt');
+    localStorage.removeItem('refresh_token');
     jwtToken = null;
+    refreshToken = null;
     document.getElementById('authOverlay').style.display = 'flex';
+
+    if (tokenToRevoke) {
+      fetch(`${API_BASE}/bnk/auth/logout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ refreshToken: tokenToRevoke })
+      }).then(response => {
+        if (!response.ok) console.error('No se pudo revocar el refresh token.');
+      }).catch(error => {
+        console.error('No se pudo contactar la API para revocar la sesión.', error);
+      });
+    }
   }
 
   // TABS & FILTROS UI
