@@ -65,14 +65,15 @@ public static class AuthHelper
         var tokens = CreateTokenPair(user, refreshToken, refreshExpiresAt);
 
         const string sql = """
-            INSERT INTO BnkUserTokens (UserId, Token, ExpiresAt)
-            VALUES (@UserId, @Token, @ExpiresAt);
+            INSERT INTO BnkUserTokens (UserId, Token, ExpiresAt, TokenFamilyId)
+            VALUES (@UserId, @Token, @ExpiresAt, @TokenFamilyId);
             """;
 
         using var cmd = new SqlCommand(sql, conn, tx);
         cmd.Parameters.Add("@UserId", SqlDbType.Int).Value = user.UserId;
         cmd.Parameters.Add("@Token", SqlDbType.NVarChar, 128).Value = refreshTokenHash;
         cmd.Parameters.Add("@ExpiresAt", SqlDbType.DateTime2).Value = refreshExpiresAt;
+        cmd.Parameters.Add("@TokenFamilyId", SqlDbType.UniqueIdentifier).Value = Guid.NewGuid();
 
         await cmd.ExecuteNonQueryAsync();
         return tokens;
